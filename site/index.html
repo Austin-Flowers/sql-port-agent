@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sql-port-agent: every run, step by step</title>
+<meta name="description" content="Watch an agent port 105 Oracle queries to Spark SQL: what it tried, what differed, and how it fixed it.">
+<style>
+:root { color-scheme: light dark; --bg: #fff; --panel: #f6f7f9; --ink: #191919; --soft: #5f6670; --line: #dfe2e7; --blue: #1b64be; --good: #006c10; --bad: #b3400a; --code: #f1f3f6; }
+@media (prefers-color-scheme: dark) { :root { --bg: #15171a; --panel: #1d2024; --ink: #ececec; --soft: #a2a9b3; --line: #30353c; --blue: #6aabf1; --good: #4cc760; --bad: #f29464; --code: #23272c; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+header { padding: 1.6rem clamp(1rem, 4vw, 2.5rem) 1.2rem; border-bottom: 1px solid var(--line); }
+h1 { margin: 0 0 .3rem; font-size: 1.5rem; line-height: 1.25; }
+header p { margin: 0; color: var(--soft); max-width: 46rem; }
+a { color: var(--blue); }
+.sums { display: flex; flex-wrap: wrap; gap: .6rem 2rem; margin: 1rem 0 0; padding: 0; list-style: none; }
+.sums b { font-size: 1.3rem; font-variant-numeric: tabular-nums; margin-right: .3rem; }
+.sums span { color: var(--soft); }
+main { display: grid; grid-template-columns: minmax(15rem, 21rem) minmax(0, 1fr); align-items: start; }
+nav { border-right: 1px solid var(--line); height: 100vh; position: sticky; top: 0; overflow: auto; padding: 1rem; }
+.pick { display: flex; gap: .5rem; margin-bottom: .6rem; }
+.pick input, .pick select { font: inherit; font-size: .92rem; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: .4rem .55rem; min-width: 0; }
+.pick input { flex: 1; }
+nav h2 { font-size: .82rem; color: var(--soft); font-weight: 600; margin: 1rem 0 .25rem; }
+nav button { display: flex; gap: .5rem; width: 100%; font: inherit; font-size: .93rem; text-align: left; color: inherit; background: none; border: 0; border-radius: 6px; padding: .3rem .5rem; cursor: pointer; }
+nav button:hover { background: var(--panel); }
+nav button[aria-current=true] { background: var(--panel); box-shadow: inset 3px 0 var(--blue); }
+nav button span:last-of-type { flex: 1; overflow-wrap: anywhere; }
+nav small { color: var(--soft); white-space: nowrap; }
+.ok { color: var(--good); } .no { color: var(--bad); }
+article { padding: 1.4rem clamp(1rem, 3vw, 2.5rem) 4rem; max-width: 62rem; }
+article h2 { margin: 0 0 .2rem; font-size: 1.25rem; }
+.trap { color: var(--soft); margin: 0 0 1.2rem; }
+h3 { font-size: 1rem; margin: 1.4rem 0 .4rem; }
+pre { margin: 0; padding: .8rem 1rem; background: var(--code); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font: .87rem/1.55 ui-monospace, "Cascadia Code", Consolas, monospace; }
+ol { list-style: none; padding: 0; margin: 0; }
+li.step { border: 1px solid var(--line); border-radius: 10px; margin-bottom: .8rem; overflow: hidden; }
+.step > div { padding: .55rem 1rem; display: flex; gap: .7rem; align-items: baseline; }
+.step pre { border-radius: 0; }
+.result { padding: .7rem 1rem; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .92rem; border-top: 1px solid var(--line); max-height: 16rem; overflow: auto; }
+.num { color: var(--soft); font-variant-numeric: tabular-nums; }
+.k { color: var(--blue); font-weight: 600; } .s { color: var(--good); }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+@media (max-width: 760px) { main { display: block; } nav { height: 42vh; position: static; border-right: 0; border-bottom: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>An agent ports Oracle SQL to Spark, and proves it</h1>
+  <p>It writes a query, runs it, reads which rows differ from Oracle's, and tries again. Pick a query to see every step. <a href="https://github.com/Austin-Flowers/sql-port-agent">Code and results</a></p>
+  <ul class="sums" id="sums"></ul>
+</header>
+<main>
+  <nav aria-label="Queries">
+    <div class="pick"><input id="find" type="search" placeholder="Find a query" aria-label="Find a query">
+      <select id="show" aria-label="Show"><option value="">All</option><option value="many">Took 3+ steps</option><option value="fail">Not solved</option></select></div>
+    <div id="list"></div>
+  </nav>
+  <article id="run" aria-live="polite"></article>
+</main>
+<script>
+const $ = id => document.getElementById(id), el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const WORDS = /('(?:[^']|'')*')|\b(select|from|where|group by|order by|having|with|recursive|as|on|left|join|union all|union|except|minus|case|when|then|else|end|and|or|not|in|is|null|nulls|first|last|over|partition by|limit|offset|interval|between|start|connect by|prior|level|desc|asc|distinct|exists|rows|range|fetch|only|ties|pivot|unpivot|for|within group|keep|dense_rank)\b/gi;
+function sql(text) {
+  const pre = el("pre"), pretty = text.trim().replace(/\s+(FROM|WHERE|GROUP BY|ORDER BY|HAVING|LEFT JOIN|JOIN|UNION ALL|START WITH|CONNECT BY|LIMIT)\b(?![^()]*\))/g, "\n$1");
+  let at = 0;
+  for (const m of pretty.matchAll(WORDS)) { pre.append(pretty.slice(at, m.index), el("span", { className: m[1] ? "s" : "k", textContent: m[0] })); at = m.index + m[0].length; }
+  pre.append(pretty.slice(at)); return pre;
+}
+const NAMES = { answer: "Answered without a query", compare: "Compare with Oracle", run_spark: "Try it in Spark", dialect_notes: "Look up the notes" };
+let runs = [], open;
+const mark = r => r.outcome === "right" ? el("span", { className: "ok", textContent: "✓", title: "right on the hidden data too" }) : el("span", { className: "no", textContent: "✗", title: "not solved" });
+function list() {
+  const q = $("find").value.toLowerCase(), show = $("show").value, box = $("list"); box.replaceChildren(); let topic;
+  for (const r of runs) {
+    if (q && !(r.source + r.trap + r.oracle).toLowerCase().includes(q)) continue;
+    if (show === "many" && r.steps.length < 3 || show === "fail" && r.outcome === "right") continue;
+    if (r.topic !== topic) box.append(el("h2", { textContent: topic = r.topic }));
+    const b = el("button", { onclick: () => { location.hash = r.source; } }, mark(r), el("span", { textContent: r.source }), el("small", { textContent: r.steps.length + (r.steps.length === 1 ? " step" : " steps") }));
+    b.setAttribute("aria-current", r === open); box.append(b);
+  }
+  if (!box.children.length) box.append(el("p", { textContent: "Nothing matches." }));
+}
+function render() {
+  open = runs.find(r => r.source === location.hash.slice(1)) || runs.find(r => r.source === "order-desc-nulls") || runs[0]; list();
+  const r = open, steps = el("ol");
+  r.steps.forEach((s, i) => {
+    const code = s.arguments.spark_sql || s.arguments.sql, bad = /^(DIFFERENT|ERROR)/.test(s.result), good = s.result.startsWith("MATCH");
+    const li = el("li", { className: "step" }, el("div", {}, el("span", { className: "num", textContent: i + 1 }), el("b", { textContent: NAMES[s.tool] || s.tool }), s.arguments.question ? el("span", { textContent: s.arguments.question }) : ""));
+    if (code) li.append(sql(code));
+    li.append(el("div", { className: "result " + (bad ? "no" : good ? "ok" : ""), textContent: s.result })); steps.append(li);
+  });
+  const end = { right: "Right on the visible data and on the hidden data.", wrong: "Wrong on the hidden data: " + r.detail, error: "Spark refuses the final query: " + r.detail }[r.outcome];
+  $("run").replaceChildren(el("h2", { textContent: r.source }), el("p", { className: "trap", textContent: r.trap }), el("h3", { textContent: "Oracle" }), sql(r.oracle),
+    el("h3", { textContent: `What the agent did, ${r.seconds} s` }), steps, el("h3", { textContent: "Verdict" }),
+    el("p", { className: r.outcome === "right" ? "ok" : "no", textContent: (r.proven ? "The agent says: proven. " : "The agent says: not proven, needs a person. ") + end }));
+}
+fetch("runs.json").then(r => r.json()).then(d => {
+  runs = d.runs;
+  for (const [n, t] of [[`${d.right} of ${d.tasks}`, "right on hidden data"], [d.proven, "called proven"], [d.proven - d.proven_and_right, "proven but wrong"], [d.model, "on one graphics card"]]) $("sums").append(el("li", {}, el("b", { textContent: n }), el("span", { textContent: t })));
+  $("find").oninput = $("show").onchange = list; addEventListener("hashchange", render); render();
+}).catch(() => { $("run").textContent = "The runs could not be loaded. Serve this folder over HTTP to see them."; });
+</script>
+</body>
+</html>
